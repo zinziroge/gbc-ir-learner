@@ -1,2 +1,4 @@
 build/
 *.bundle
+out/
+__pycache__/

@@ -1,0 +1,54 @@
+; GB cartridge bus on PIO0 (GPIO base 0).
+;
+; How the Chromatic drives the bus (ModRetro oss-chromatic-console-fpga,
+; esp32t/src/rtl/EMU/cart.v and CORE/gb.v):
+;   - /RD is low in every M-cycle except write cycles, so /RD edges do not
+;     mark reads. The address changes ~180 ns after the cycle starts.
+;   - During OAM DMA / HDMA from the cartridge the address follows the DMA
+;     source every internal clock (~2 bytes/us), and the console latches the
+;     data bus continuously.
+;   - For writes: /RD rises at clk 3, the console drives D from clk 7 and /WR
+;     is low from clk 8 to 14 (one clk = 59.6 ns in normal speed).
+;   - While the cartridge slot is powered but idle, every bus signal including
+;     /RD and /WR is driven low.
+; So the cartridge follows the address continuously (gb_read), drives the data
+; bus whenever /RD is low and /WR is high (gb_oe), and samples writes in the
+; middle of the /WR pulse (gb_write).
+
+; Address follower. X holds the upper 16 bits of a 64 KB-aligned table in
+; SRAM. Each loop pushes (X << 16 | A15..A0); DMA turns that into a read of
+; the table and returns the byte, which is put on D0-D7.
+; in_base = GP0, out_base = GP16 (8 pins), shift left, no autopush/autopull.
+.program gb_read
+.wrap_target
+    mov isr, x
+    in pins, 16
+    push block
+    pull block
+    out pins, 8
+.wrap
+
+; Output enable for D0-D7. jmp_pin = /WR (GP25), out_base = GP16 (8 pins).
+.program gb_oe
+.wrap_target
+release:
+    mov osr, null
+    out pindirs, 8
+    wait 0 gpio 24          ; /RD low
+    jmp pin drive           ; and /WR high -> a read cycle
+    jmp release             ; both low: console idle/off, never drive
+drive:
+    mov osr, ~null
+    out pindirs, 8
+    wait 1 gpio 24          ; until /RD rises
+.wrap
+
+; Write capture. On the /WR falling edge, waits ~100 ns at 200 MHz and pushes
+; A0-A15 (bits 0-15) and D0-D7 (bits 16-23). in_base = GP0, shift left.
+.program gb_write
+.wrap_target
+    wait 1 gpio 25
+    wait 0 gpio 25 [20]
+    in pins, 24
+    push noblock
+.wrap
