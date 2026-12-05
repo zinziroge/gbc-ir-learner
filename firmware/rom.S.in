@@ -1,0 +1,8 @@
+// GB の ROM（@IRLEARN_ROM@）をフラッシュに置く。起動時に gb_mem（SRAM）へ写す。
+    .section .rodata.gb_rom, "a"
+    .balign 4
+    .global gb_rom
+gb_rom:
+    .incbin "@IRLEARN_ROM@"
+    .global gb_rom_end
+gb_rom_end:
