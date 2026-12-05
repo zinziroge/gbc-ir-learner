@@ -14,6 +14,7 @@ DEF rHDMA5 EQU $FF55
 DEF rRP    EQU $FF56   ; 赤外線ポート
 DEF rBCPS  EQU $FF68
 DEF rBCPD  EQU $FF69
+DEF rSVBK  EQU $FF70   ; WRAM バンク (D000-DFFF)
 
 ; rRP の値
 ;  bit0   : 1=LED点灯

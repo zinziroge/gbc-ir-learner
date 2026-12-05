@@ -32,10 +32,11 @@ endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IRLEARN_ROM})
 file(SIZE ${IRLEARN_ROM} rom_size)
 file(READ ${IRLEARN_ROM} rom_hdr OFFSET 327 LIMIT 3 HEX)  # 0x147 種類, 0x148 ROM サイズ, 0x149 RAM サイズ
-# このファームはバンク切り替えもカート RAM もしない：MBC なし・32KB・RAM なしだけを受ける
+# このファームはバンク切り替えをしない：MBC なし・32KB だけを受ける。A000-BFFF はカート RAM
+# ではなく、学習したコードを預かる窓（cart_regs.h）として答える
 if(NOT rom_size EQUAL 32768 OR NOT rom_hdr STREQUAL "000000")
     message(FATAL_ERROR "${IRLEARN_ROM}: ${rom_size} バイト、ヘッダ 0147-0149 = ${rom_hdr}。"
-                        "32KB・MBC なし・RAM なし（000000）の ROM だけを載せられる")
+                        "32KB・MBC なし（ヘッダ 000000）の ROM だけを載せられる")
 endif()
 configure_file(${CMAKE_CURRENT_LIST_DIR}/rom.S.in ${CMAKE_CURRENT_BINARY_DIR}/rom.S @ONLY)
 set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/rom.S PROPERTIES OBJECT_DEPENDS ${IRLEARN_ROM})
@@ -44,6 +45,8 @@ set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/rom.S PROPERTIES OBJECT_
 set(COMMON ${CMAKE_CURRENT_LIST_DIR}/common)
 add_executable(irlearn
     main.c
+    cart.c
+    store.c
     ${CMAKE_CURRENT_BINARY_DIR}/rom.S
     ${COMMON}/board.c
     ${COMMON}/console.c
@@ -59,8 +62,8 @@ target_compile_definitions(irlearn PRIVATE
     USBD_PRODUCT="IR learner cart${CC_PRODUCT_SUFFIX}"
     PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS=0)
 target_link_libraries(irlearn
-    pico_stdlib pico_bootrom
-    hardware_pio hardware_dma hardware_vreg hardware_clocks hardware_watchdog)
+    pico_stdlib pico_bootrom pico_multicore
+    hardware_pio hardware_dma hardware_vreg hardware_clocks hardware_watchdog hardware_flash)
 pico_enable_stdio_usb(irlearn 1)
 pico_enable_stdio_uart(irlearn 0)
 pico_add_extra_outputs(irlearn)

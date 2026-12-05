@@ -1,11 +1,14 @@
 // IR 学習リモコンのカートリッジ（chromatic_cam の基板、RP2350B）。
 //
-// irlearn.gbc（32KB、MBC なし、RAM なし、CGB 専用、倍速で動く）をフラッシュから
-// SRAM の 64KB の表（gb_mem）に写し、PIO0 + DMA（common/gbbus）が読み出しに
-// 答える。CPU は応答に関わらないので、倍速の応答期限（約 400ns）は PIO と DMA
-// だけで守る（アドレスを追いかける 1 周が 100ns 前後の見込み）。
+// irlearn.gbc（32KB、MBC なし、CGB 専用、倍速で動く）をフラッシュから SRAM の 64KB の表
+// （gb_mem）に写し、PIO0 + DMA（common/gbbus）が読み出しに答える。CPU は応答に関わらない
+// ので、倍速の応答期限（約 400ns）は PIO と DMA だけで守る（1 周 100ns 前後の見込み）。
 //
-//   core0：USB コンソール、LED、バスの測定（core1 は使わない）
+// 学習したコードを預かる（store.c、カートのフラッシュに保存）。GB とは A000-BFFF の窓で
+// やりとりする（cart_regs.h、src/cart.inc）。
+//   core1：GB の書き込みを拾って窓に写す。命令（CART_CMD）が来たら core0 に知らせる。
+//          フラッシュを書いている間も止まらないよう、RAM だけで動く
+//   core0：命令の実行とフラッシュへの保存、USB コンソール、LED、バスの測定
 //
 // LED（HM0360 版の基板だけ。OV7675 版には GPIO の LED がない）
 //   LED1：アドレスバスが動いている（Chromatic がカートのコードを実行中）
@@ -14,14 +17,20 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <stdlib.h>
+
 #include "board.h"
+#include "cart.h"
 #include "console.h"
 #include "gbbus.h"
 #include "hardware/structs/sio.h"
+#include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "pico/bootrom.h"
+#include "pico/multicore.h"
 #include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
+#include "store.h"
 
 #define SYS_KHZ 200000
 
@@ -50,11 +59,38 @@ static busrate_t last_rate;
 // $00 なら数バイト手前になるが、判定の目安には足りる）。
 static uint16_t rom_used_end;
 
-// 書き込み（/WR）の数。この ROM はカートに書かないので、0000-7FFF・A000-BFFF への
-// 書き込みが見えたら GB のプログラムが暴走している疑いがある。
-static uint32_t n_writes, n_cart_writes;
-static uint16_t last_cart_addr;
-static uint8_t last_cart_data;
+// core1 が数える書き込み（/WR）。この ROM は 0000-7FFF に書かないので、そこへの書き込みが
+// 見えたら GB のプログラムが暴走している疑いがある。
+static volatile uint32_t n_writes, n_window_writes, n_rom_writes;
+static volatile uint16_t last_rom_addr;
+static volatile uint8_t last_rom_data;
+static volatile uint32_t cmd_count;  // CART_CMD に書かれた回数
+
+// core0 が実行した命令
+static uint32_t n_cmds;
+static uint8_t last_cmd, last_res;
+
+// GB の書き込みを窓に写す（cart.h）。GB が読み返すのは早くても約 1us あと。
+static void __not_in_flash_func(core1_main)(void) {
+    for (;;) {
+        uint16_t a;
+        uint8_t d;
+        if (!gbbus_poll_write(&a, &d)) continue;
+        n_writes++;
+        int w = cart_window_write(gb_mem, a, d);
+        if (w) {
+            n_window_writes++;
+            if (w == 2) {
+                __dmb();
+                cmd_count++;
+            }
+        } else if (a < 0x8000) {
+            n_rom_writes++;
+            last_rom_addr = a;
+            last_rom_data = d;
+        }
+    }
+}
 
 // A0-A15 と PHI を `us` マイクロ秒のあいだ見張って数える。1 回の読み取りは約 50ns
 // （倍速の 1 M サイクル 477ns に 9 回ほど）。ビットごとの変わる時刻のずれで
@@ -108,19 +144,6 @@ static bool bus_moving(void) {
     return false;
 }
 
-static void poll_writes(void) {
-    uint16_t a;
-    uint8_t d;
-    while (gbbus_poll_write(&a, &d)) {
-        n_writes++;
-        if (a < 0x8000 || (a >= 0xA000 && a < 0xC000)) {
-            n_cart_writes++;
-            last_cart_addr = a;
-            last_cart_data = d;
-        }
-    }
-}
-
 static void print_header(void) {
     char title[17];
     memcpy(title, &gb_mem[0x134], 16);
@@ -160,25 +183,45 @@ static void cmd_stat(void) {
             printf("no ROM reads (the GB code is not running from the cartridge)\n");
         }
     }
-    printf("writes %lu, to cartridge %lu", (unsigned long)n_writes, (unsigned long)n_cart_writes);
-    if (n_cart_writes)
-        printf(" (last %02X at %04X; this ROM never writes there)", last_cart_data, last_cart_addr);
+    printf("writes %lu: to the window %lu, to the ROM area %lu", (unsigned long)n_writes,
+           (unsigned long)n_window_writes, (unsigned long)n_rom_writes);
+    if (n_rom_writes) printf(" (last %02X at %04X; this ROM never writes there)", last_rom_data, last_rom_addr);
     printf("\n");
+    printf("commands %lu", (unsigned long)n_cmds);
+    if (n_cmds) printf(" (last %02X, result %u)", last_cmd, last_res);
+    printf("\n");
+    store_print_status();
+}
+
+// code <リモコン 1-8> <ボタン 1-12>
+static void cmd_code(int argc, char **argv) {
+    if (argc != 3 || !store_print_code((uint8_t)(atoi(argv[1]) - 1), (uint8_t)(atoi(argv[2]) - 1)))
+        printf("usage: code <remote 1-%d> <button 1-%d>\n", N_REMOTES, N_BUTTONS);
 }
 
 int main(void) {
     board_init();
     board_set_sys_clock(SYS_KHZ);
     gbbus_init(gb_rom, gb_rom_end - gb_rom);  // Chromatic はスロットの電源を入れて約 60ms で読み始める
+    multicore_launch_core1(core1_main);
+    store_init();   // GB が窓を見るのは起動画面のあと（数秒後）
+    cart_window_init(gb_mem);
     stdio_init_all();
 
     rom_used_end = 0x7FFF;
     while (rom_used_end > 0x150 && (gb_mem[rom_used_end] == 0x00 || gb_mem[rom_used_end] == 0xFF)) rom_used_end--;
 
     bool was_connected = false;
-    uint32_t last_moving = 0, last_measure = 0;
+    uint32_t last_moving = 0, last_measure = 0, cmd_done = 0;
     bool double_speed = false;
     for (;;) {
+        uint32_t c = cmd_count;
+        if (c != cmd_done) {
+            cmd_done = c;
+            last_res = cart_do_command(gb_mem, &last_cmd);
+            n_cmds++;
+        }
+
         uint32_t now = to_ms_since_boot(get_absolute_time());
         if (bus_moving()) last_moving = now;
         bool moving = last_moving && now - last_moving < 200;
@@ -190,11 +233,10 @@ int main(void) {
             double_speed = is_double_speed(&last_rate);
         }
         led_set(PIN_LED2, (now / (double_speed ? 125 : 500)) % 2);
-        poll_writes();
 
         bool connected = stdio_usb_connected();
         if (connected && !was_connected) {
-            printf("\nIR learner cartridge (" BOARD_NAME " board). commands: stat, usbboot, reset\n");
+            printf("\nIR learner cartridge (" BOARD_NAME " board). commands: stat, dir, code R B, usbboot, reset\n");
             cmd_stat();
             console_prompt();
         }
@@ -203,6 +245,8 @@ int main(void) {
         char **argv;
         if (console_poll(&argc, &argv)) {
             if (!strcmp(argv[0], "stat")) cmd_stat();
+            else if (!strcmp(argv[0], "dir")) store_print_dir();
+            else if (!strcmp(argv[0], "code")) cmd_code(argc, argv);
             else if (!strcmp(argv[0], "usbboot")) reset_usb_boot(0, 0);
             else if (!strcmp(argv[0], "reset")) watchdog_reboot(0, 0, 0);
             else printf("unknown command\n");
